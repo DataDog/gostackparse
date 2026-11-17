@@ -188,7 +188,7 @@ var (
 )
 
 var goroutineHeader = regexp.MustCompile(
-	`^(\d+) [^[]*\[([^,\]{]+)(?:, (\d+) minutes)?(, locked to thread)?(?: labels:\{.*\})?\](?: \{.*\})?:$`,
+	`^(\d+) [^[]*\[([^,\]{]+)(?:, (\d+) minutes)?(, locked to thread)?(?:, synctest bubble \d+)?(?: labels:\{.*\})?\](?: \{.*\})?:$`,
 )
 
 // parseGoroutineHeader parses a goroutine header line and returns a new
@@ -198,6 +198,7 @@ var goroutineHeader = regexp.MustCompile(
 // Example Input:
 // 1 [chan receive, 6883 minutes]:
 // 1 gp=0xffffffffff m=0 mp=0xffffff [chan receive, 6883 minutes]:
+// 1 [chan receive, synctest bubble 1]:
 // 1 [chan receive labels:{"k": "v"}]:
 // 1 [chan receive] {k: v}:
 //
