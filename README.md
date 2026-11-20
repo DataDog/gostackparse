@@ -26,6 +26,8 @@ func main() {
 
 Use `ParseWithOptions` with `ParseOptions{KeepIncomplete: true}` to keep goroutines with incomplete stacks.
 The parser sets `Incomplete` on these goroutines and still returns errors.
+Set `MaxLineSize` to parse lines longer than 64 KiB.
+Without it, the parser stops at the first such line and returns `bufio.ErrTooLong`.
 
 The result is a simple list of [Goroutine](https://pkg.go.dev/github.com/DataDog/gostackparse#Goroutine) structs:
 
