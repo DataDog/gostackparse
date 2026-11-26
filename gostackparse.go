@@ -326,7 +326,12 @@ func parseFile(line []byte, f *Frame) (ret bool) {
 		stateLine
 	)
 
-	var state = stateFilename
+	var (
+		state = stateFilename
+		// fileEnd defers the f.File copy to the exit, so each ":digit" pair in a
+		// file name does not copy the name again.
+		fileEnd = -1
+	)
 	for i, c := range line {
 		switch state {
 		case stateFilename:
@@ -335,7 +340,7 @@ func parseFile(line []byte, f *Frame) (ret bool) {
 			}
 		case stateColon:
 			if isDigit(c) {
-				f.File = string(line[0 : i-1])
+				fileEnd = i - 1
 				f.Line = int(c - '0')
 				state = stateLine
 				ret = true
@@ -343,14 +348,24 @@ func parseFile(line []byte, f *Frame) (ret bool) {
 				state = stateFilename
 			}
 		case stateLine:
-			if c == ' ' {
+			// A space ends the line number. Any other non-digit means the digits were
+			// part of the file name, e.g. /tmp/dir:123/main.go:2, so the scan continues.
+			switch {
+			case c == ' ':
+				f.File = string(line[:fileEnd])
 				return true
-			} else if !isDigit(c) {
-				return false
+			case isDigit(c):
+				f.Line = f.Line*10 + int(c-'0')
+			case c == ':':
+				state, ret = stateColon, false
+			default:
+				state, ret = stateFilename, false
 			}
-			f.Line = f.Line*10 + int(c-'0')
 		}
 
+	}
+	if fileEnd >= 0 {
+		f.File = string(line[:fileEnd])
 	}
 	return
 }

@@ -505,6 +505,13 @@ func TestFuzzCorupus(t *testing.T) {
 	}
 }
 
+func Test_parseFileAllocs(t *testing.T) {
+	// Many ":digit" pairs in a file name must still copy the name only once.
+	line := []byte("\t/" + strings.Repeat(":1", 1<<10))
+	var f Frame
+	require.Equal(t, 1.0, testing.AllocsPerRun(10, func() { parseFile(line, &f) }))
+}
+
 func Test_parseFile(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -553,6 +560,24 @@ func Test_parseFile(t *testing.T) {
 				Line: 2969,
 			},
 			wantReturn: true,
+		},
+		{
+			name:       "colon and digits in a directory",
+			line:       "\t/tmp/dir:123/main.go:2 +0x2c",
+			wantFrame:  Frame{File: "/tmp/dir:123/main.go", Line: 2},
+			wantReturn: true,
+		},
+		{
+			name:       "colon and digits twice",
+			line:       "\t/a:1:2",
+			wantFrame:  Frame{File: "/a:1", Line: 2},
+			wantReturn: true,
+		},
+		{
+			name:       "colon and digits without line",
+			line:       "\t/tmp/dir:123/main.go",
+			wantFrame:  Frame{File: "/tmp/dir", Line: 123},
+			wantReturn: false,
 		},
 	}
 	for _, tt := range tests {
