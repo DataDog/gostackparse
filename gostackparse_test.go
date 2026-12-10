@@ -203,6 +203,86 @@ func TestParseGoroutineHeader_Synctest(t *testing.T) {
 	}
 }
 
+func TestParse_CgoFrames(t *testing.T) {
+	const header = "goroutine 1 [syscall]:\n"
+	const frame = "main.f()\n\t/main.go:1 +0x1\n"
+	goFrame := &Frame{Func: "main.f", File: "/main.go", Line: 1}
+	nonGo := &Frame{Func: "non-Go function"}
+	for _, tt := range []struct {
+		name   string
+		input  string
+		stack  []*Frame
+		errs   []string
+		wantID int
+	}{
+		{
+			name:   "symbol and location",
+			input:  header + "cLeaf\n\t/tmp/crash.c:3 pc=0x484c34\n" + frame,
+			stack:  []*Frame{{Func: "cLeaf", File: "/tmp/crash.c", Line: 3}, goFrame},
+			wantID: 1,
+		},
+		{
+			name:   "no symbol and no location",
+			input:  header + "non-Go function\n\tpc=0x1\n" + frame,
+			stack:  []*Frame{nonGo, goFrame},
+			wantID: 1,
+		},
+		{
+			name:   "no symbolizer",
+			input:  header + "non-Go function at pc=0x1111\nnon-Go function at pc=0x2222\n" + frame,
+			stack:  []*Frame{nonGo, nonGo, goFrame},
+			wantID: 1,
+		},
+		{
+			// In a cgo callback stack, the runtime prints C frames between Go frames.
+			name:   "C frame between Go frames",
+			input:  header + frame + "cLeaf\n\t/tmp/crash.c:3 pc=0x484c34\n" + "main.g()\n\t/main.go:2 +0x1\n",
+			stack:  []*Frame{goFrame, {Func: "cLeaf", File: "/tmp/crash.c", Line: 3}, {Func: "main.g", File: "/main.go", Line: 2}},
+			wantID: 1,
+		},
+		{
+			// A Go location line with fp/sp/pc registers after a line without
+			// parentheses is not a C frame.
+			name:  "Go location line with registers",
+			input: header + "cLeaf\n\t/x.go:1 +0x1 fp=0x1 sp=0x1 pc=0x1\n" + frame,
+			errs:  []string{`invalid function call on line 2: "cLeaf"`},
+		},
+		{
+			name:  "symbol without a C location",
+			input: header + "cLeaf\n\t/main.go:1 +0x1\n",
+			errs:  []string{`invalid function call on line 2: "cLeaf"`},
+		},
+		{
+			name:  "symbol at EOF",
+			input: header + frame + "exit status 2",
+			errs:  []string{`invalid function call on line 4: "exit status 2"`},
+		},
+		{
+			name:   "symbol before a goroutine header",
+			input:  header + frame + "cLeaf\ngoroutine 2 [running]:\n" + frame,
+			stack:  []*Frame{goFrame},
+			errs:   []string{`invalid function call on line 4: "cLeaf"`},
+			wantID: 2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gs, errs := Parse(strings.NewReader(tt.input))
+			var errS []string
+			for _, err := range errs {
+				errS = append(errS, err.Error())
+			}
+			require.Equal(t, tt.errs, errS)
+			if tt.stack == nil {
+				require.Empty(t, gs)
+				return
+			}
+			require.Len(t, gs, 1)
+			require.Equal(t, tt.wantID, gs[0].ID)
+			require.Equal(t, tt.stack, gs[0].Stack)
+		})
+	}
+}
+
 type dump struct {
 	header    headerLine
 	stack     []frameLines

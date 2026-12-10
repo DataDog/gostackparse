@@ -1,0 +1,230 @@
+{
+  "Errors": null,
+  "Goroutines": [
+    {
+      "ID": 1,
+      "State": "syscall",
+      "Wait": 0,
+      "LockedToThread": false,
+      "Stack": [
+        {
+          "Func": "cLeaf",
+          "File": "/tmp/cgox/real/crash.c",
+          "Line": 3
+        },
+        {
+          "Func": "runtime.cgocall",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/cgocall.go",
+          "Line": 167
+        },
+        {
+          "Func": "main._Cfunc_cRoot",
+          "File": "_cgo_gotypes.go",
+          "Line": 48
+        },
+        {
+          "Func": "main.goCaller",
+          "File": "/tmp/cgox/real/main.go",
+          "Line": 11
+        },
+        {
+          "Func": "main.main",
+          "File": "/tmp/cgox/real/main.go",
+          "Line": 13
+        },
+        {
+          "Func": "runtime.main",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 290
+        },
+        {
+          "Func": "runtime.goexit",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "Line": 1447
+        }
+      ],
+      "FramesElided": false,
+      "CreatedBy": null
+    },
+    {
+      "ID": 2,
+      "State": "force gc (idle)",
+      "Wait": 0,
+      "LockedToThread": false,
+      "Stack": [
+        {
+          "Func": "runtime.gopark",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 462
+        },
+        {
+          "Func": "runtime.goparkunlock",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 468
+        },
+        {
+          "Func": "runtime.forcegchelper",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 375
+        },
+        {
+          "Func": "runtime.goexit",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "Line": 1447
+        }
+      ],
+      "FramesElided": false,
+      "CreatedBy": {
+        "Func": "runtime.init.7",
+        "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+        "Line": 363
+      }
+    },
+    {
+      "ID": 3,
+      "State": "GC sweep wait",
+      "Wait": 0,
+      "LockedToThread": false,
+      "Stack": [
+        {
+          "Func": "runtime.gopark",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 462
+        },
+        {
+          "Func": "runtime.goparkunlock",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 468
+        },
+        {
+          "Func": "runtime.bgsweep",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcsweep.go",
+          "Line": 279
+        },
+        {
+          "Func": "runtime.gcenable.gowrap1",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go",
+          "Line": 214
+        },
+        {
+          "Func": "runtime.goexit",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "Line": 1447
+        }
+      ],
+      "FramesElided": false,
+      "CreatedBy": {
+        "Func": "runtime.gcenable",
+        "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go",
+        "Line": 214
+      }
+    },
+    {
+      "ID": 4,
+      "State": "GC scavenge wait",
+      "Wait": 0,
+      "LockedToThread": false,
+      "Stack": [
+        {
+          "Func": "runtime.gopark",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 462
+        },
+        {
+          "Func": "runtime.goparkunlock",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 468
+        },
+        {
+          "Func": "runtime.(*scavengerState).park",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcscavenge.go",
+          "Line": 425
+        },
+        {
+          "Func": "runtime.bgscavenge",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcscavenge.go",
+          "Line": 653
+        },
+        {
+          "Func": "runtime.gcenable.gowrap2",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go",
+          "Line": 215
+        },
+        {
+          "Func": "runtime.goexit",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "Line": 1447
+        }
+      ],
+      "FramesElided": false,
+      "CreatedBy": {
+        "Func": "runtime.gcenable",
+        "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go",
+        "Line": 215
+      }
+    },
+    {
+      "ID": 18,
+      "State": "GOMAXPROCS updater (idle)",
+      "Wait": 0,
+      "LockedToThread": false,
+      "Stack": [
+        {
+          "Func": "runtime.gopark",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 462
+        },
+        {
+          "Func": "runtime.goparkunlock",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 468
+        },
+        {
+          "Func": "runtime.updateMaxProcsGoroutine",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 7095
+        },
+        {
+          "Func": "runtime.goexit",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "Line": 1447
+        }
+      ],
+      "FramesElided": false,
+      "CreatedBy": {
+        "Func": "runtime.defaultGOMAXPROCSUpdateEnable",
+        "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+        "Line": 7083
+      }
+    },
+    {
+      "ID": 19,
+      "State": "finalizer wait",
+      "Wait": 0,
+      "LockedToThread": false,
+      "Stack": [
+        {
+          "Func": "runtime.gopark",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "Line": 462
+        },
+        {
+          "Func": "runtime.runFinalizers",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mfinal.go",
+          "Line": 210
+        },
+        {
+          "Func": "runtime.goexit",
+          "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "Line": 1447
+        }
+      ],
+      "FramesElided": false,
+      "CreatedBy": {
+        "Func": "runtime.createfing",
+        "File": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mfinal.go",
+        "Line": 172
+      }
+    }
+  ]
+}
