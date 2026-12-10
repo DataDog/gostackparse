@@ -1,0 +1,16 @@
+goroutine 6 [running]:
+main.printStack()
+	/tmp/gsp-fixture/dir:123/main.go:21 +0x40
+main.main.func1()
+	/tmp/gsp-fixture/dir:123/main.go:14 +0x48
+created by main.main in goroutine 1
+	/tmp/gsp-fixture/dir:123/main.go:12 +0x70
+
+goroutine 1 [sync.WaitGroup.Wait]:
+sync.runtime_SemacquireWaitGroup(0x40000021c0?)
+	/usr/local/go/src/runtime/sema.go:110 +0x2c
+sync.(*WaitGroup).Wait(0x400000e160)
+	/usr/local/go/src/sync/waitgroup.go:118 +0x70
+main.main()
+	/tmp/gsp-fixture/dir:123/main.go:16 +0x78
+
