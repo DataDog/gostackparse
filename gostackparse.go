@@ -28,6 +28,7 @@ const (
 	stateCreatedByFunc
 	stateCreatedByFile
 	stateOriginatingFrom
+	stateCgoFile
 )
 
 // Parse parses a goroutines stack trace dump as produced by runtime.Stack().
@@ -148,6 +149,16 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 					state = stateOriginatingFrom
 					goto statemachine
 				}
+				if cgoF, needsLocation := parseCgoFunc(line); cgoF != nil {
+					f = cgoF
+					if needsLocation {
+						state = stateCgoFile
+					} else {
+						g.Stack = append(g.Stack, f)
+						state = stateCreatedBy
+					}
+					continue
+				}
 				abortGoroutine("invalid function call")
 				continue
 			}
@@ -156,6 +167,18 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 			} else {
 				state = stateCreatedByFile
 			}
+		case stateCgoFile:
+			if !parseCgoFile(line, f) {
+				// Not a C frame: report the function line, as without C frame
+				// support, then parse this line again.
+				next := line
+				line, lineNum = []byte(f.Func), lineNum-1
+				abortGoroutine("invalid function call")
+				line, lineNum = next, lineNum+1
+				goto statemachine
+			}
+			g.Stack = append(g.Stack, f)
+			state = stateCreatedBy
 		case stateStackFile, stateCreatedByFile:
 			if !parseFile(line, f) {
 				abortGoroutine("invalid file:line ref")
@@ -188,12 +211,17 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 	return goroutines, errs
 }
 
+// nonGoFunc is the name that the runtime prints for a C frame without a symbol.
+const nonGoFunc = "non-Go function"
+
 var (
 	goroutinePrefix       = []byte("goroutine ")
 	createdByPrefix       = []byte("created by ")
 	originatingFromPrefix = []byte("[originating from goroutine ")
 	originatingFromSuffix = []byte("]:")
 	framesElidedSuffix    = []byte("frames elided...")
+	nonGoFuncAtPrefix     = []byte(nonGoFunc + " at pc=0x")
+	cgoPCPrefix           = []byte("pc=0x")
 )
 
 var goroutineHeader = regexp.MustCompile(
@@ -301,6 +329,51 @@ func parseFunc(line []byte, state parserState) *Frame {
 		return nil
 	}
 	return &Frame{Func: string(line[0:openIndex])}
+}
+
+// parseCgoFunc recognizes the C frame function lines that the Go runtime
+// prints around cgo calls, and returns the frame and whether the runtime
+// prints a location line for it. It returns nil for a Go frame line.
+func parseCgoFunc(line []byte) (*Frame, bool) {
+	// Without a symbolizer, the runtime prints each C frame on one line.
+	if bytes.HasPrefix(line, nonGoFuncAtPrefix) {
+		return &Frame{Func: nonGoFunc}, false
+	}
+	// With a symbolizer, the runtime adds no parentheses, then prints the
+	// location line. Names with parentheses are not treated as C frames.
+	if len(line) > 0 && line[0] != '\t' && bytes.IndexAny(line, "()") < 0 {
+		return &Frame{Func: string(line)}, true
+	}
+	return nil, false
+}
+
+// parseCgoFile parses the location line of a symbolized C frame and updates f
+// accordingly or returns false on error. The runtime prints the file and line
+// only if the symbolizer gives them.
+//
+// Example Input:
+// \t/tmp/crash.c:3 pc=0x484c34
+// \tpc=0x484c34
+//
+// Example Update:
+// &Frame{File: "/tmp/crash.c", Line: 3}
+func parseCgoFile(line []byte, f *Frame) bool {
+	if len(line) < 2 || line[0] != '\t' {
+		return false
+	}
+	i := bytes.LastIndex(line, cgoPCPrefix)
+	if i < 1 || (i > 1 && line[i-1] != ' ') {
+		return false
+	}
+	if i == 1 {
+		return true
+	}
+	if !parseFile(line[:i], f) {
+		return false
+	}
+	// parseFile stops at the first space, so a Go location line with more
+	// tokens after file:line would pass. A C location line has none.
+	return len("\t")+len(f.File)+1+len(strconv.Itoa(f.Line)) == i-1
 }
 
 // parseFile parses a file line and updates f accordingly or returns false on
