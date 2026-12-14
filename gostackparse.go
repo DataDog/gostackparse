@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -57,16 +58,22 @@ type ParseOptions struct {
 // ParseWithOptions parses a goroutine stack trace dump with the given options.
 // See Parse for the input format and error handling.
 func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
+	// funcTailInitialCap preallocates stack space for the argument suffix of a
+	// function line so symbolized cgo frames avoid heap allocations on Go frames.
+	const funcTailInitialCap = 256
+
 	var (
 		sc      = bufio.NewScanner(r)
 		state   parserState
 		lineNum int
 		line    []byte
 
-		goroutines []*Goroutine
-		errs       []error
-		g          *Goroutine
-		f          *Frame
+		goroutines  []*Goroutine
+		errs        []error
+		g           *Goroutine
+		f           *Frame
+		funcTailBuf [funcTailInitialCap]byte
+		funcTail    []byte
 
 		abortGoroutine = func(msg string) {
 			err := fmt.Errorf(
@@ -163,6 +170,7 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 				continue
 			}
 			if state == stateStackFunc {
+				funcTail = append(funcTailBuf[:0], line[len(f.Func):]...)
 				state = stateStackFile
 			} else {
 				state = stateCreatedByFile
@@ -180,10 +188,21 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 			g.Stack = append(g.Stack, f)
 			state = stateCreatedBy
 		case stateStackFile, stateCreatedByFile:
-			if !parseFile(line, f) {
+			ok, cgoOnlyPC := parseFileWithMeta(line, f)
+			if !ok {
+				if state == stateStackFile && parseCgoFile(line, f) {
+					f.Func += string(funcTail)
+					g.Stack = append(g.Stack, f)
+					state = stateCreatedBy
+					continue
+				}
 				abortGoroutine("invalid file:line ref")
 				continue
 			}
+			if state == stateStackFile && cgoOnlyPC {
+				f.Func += string(funcTail)
+			}
+
 			// Attach f only after parseFile succeeds so KeepIncomplete never keeps a half frame.
 			if state == stateStackFile {
 				g.Stack = append(g.Stack, f)
@@ -221,6 +240,9 @@ var (
 	originatingFromSuffix = []byte("]:")
 	framesElidedSuffix    = []byte("frames elided...")
 	nonGoFuncAtPrefix     = []byte(nonGoFunc + " at pc=0x")
+	offsetPrefix          = []byte("+0x")
+	fpPrefix              = []byte("fp=0x")
+	spPrefix              = []byte("sp=0x")
 	cgoPCPrefix           = []byte("pc=0x")
 )
 
@@ -303,44 +325,48 @@ func parseFunc(line []byte, state parserState) *Frame {
 		return &Frame{Func: string(line)}
 	}
 
-	// A valid func call is supposed to have at least one matched pair of parens.
-	// Multiple matched pairs are allowed, but nesting is not.
-	var (
-		openIndex  = -1
-		closeIndex = -1
-	)
-	for i, r := range line {
-		switch r {
+	firstOpen := bytes.IndexByte(line, '(')
+	if firstOpen < 0 || bytes.IndexByte(line[:firstOpen], ')') >= 0 {
+		return nil
+	}
+	if firstOpen > 0 && line[len(line)-1] == ')' &&
+		bytes.IndexByte(line[firstOpen+1:], '(') < 0 &&
+		bytes.IndexByte(line[firstOpen+1:len(line)-1], ')') < 0 {
+		return &Frame{Func: string(line[:firstOpen])}
+	}
+
+	openIndex := firstOpen
+	depth := 1
+	for i := firstOpen + 1; i < len(line); i++ {
+		switch line[i] {
 		case '(':
-			if openIndex != -1 && closeIndex == -1 {
-				return nil
+			if depth == 0 {
+				openIndex = i
 			}
-			openIndex = i
-			closeIndex = -1
+			depth++
 		case ')':
-			if openIndex == -1 || closeIndex != -1 {
+			if depth == 0 {
 				return nil
 			}
-			closeIndex = i
+			depth--
 		}
 	}
 
-	if openIndex == -1 || closeIndex == -1 || openIndex == 0 {
+	if depth != 0 || openIndex <= 0 {
 		return nil
 	}
 	return &Frame{Func: string(line[0:openIndex])}
 }
 
-// parseCgoFunc recognizes the C frame function lines that the Go runtime
-// prints around cgo calls, and returns the frame and whether the runtime
-// prints a location line for it. It returns nil for a Go frame line.
+// parseCgoFunc recognizes C frame function lines without parentheses that the
+// Go runtime prints around cgo calls, and returns the frame and whether the
+// runtime prints a location line for it. It returns nil for lines with
+// parentheses (such as Go frame lines).
 func parseCgoFunc(line []byte) (*Frame, bool) {
 	// Without a symbolizer, the runtime prints each C frame on one line.
 	if bytes.HasPrefix(line, nonGoFuncAtPrefix) {
 		return &Frame{Func: nonGoFunc}, false
 	}
-	// With a symbolizer, the runtime adds no parentheses, then prints the
-	// location line. Names with parentheses are not treated as C frames.
 	if len(line) > 0 && line[0] != '\t' && bytes.IndexAny(line, "()") < 0 {
 		return &Frame{Func: string(line)}, true
 	}
@@ -361,19 +387,28 @@ func parseCgoFile(line []byte, f *Frame) bool {
 	if len(line) < 2 || line[0] != '\t' {
 		return false
 	}
-	i := bytes.LastIndex(line, cgoPCPrefix)
-	if i < 1 || (i > 1 && line[i-1] != ' ') {
+	sp := bytes.LastIndexByte(line, ' ')
+	var i int
+	if sp < 0 {
+		i = 1
+	} else {
+		i = sp + 1
+	}
+	if !bytes.HasPrefix(line[i:], cgoPCPrefix) || !isHex(line[i+len(cgoPCPrefix):]) {
 		return false
 	}
 	if i == 1 {
 		return true
 	}
-	if !parseFile(line[:i], f) {
+	var loc Frame
+	if !parseFile(line[:i], &loc) {
 		return false
 	}
-	// parseFile stops at the first space, so a Go location line with more
-	// tokens after file:line would pass. A C location line has none.
-	return len("\t")+len(f.File)+1+len(strconv.Itoa(f.Line)) == i-1
+	if len("\t")+len(loc.File)+1+digitLen(loc.Line) != i-1 {
+		return false
+	}
+	f.File, f.Line = loc.File, loc.Line
+	return true
 }
 
 // parseFile parses a file line and updates f accordingly or returns false on
@@ -387,60 +422,127 @@ func parseCgoFile(line []byte, f *Frame) bool {
 //
 // Note: The +0x36c is the relative pc offset from the function entry pc. It's
 // omitted if it's 0.
-func parseFile(line []byte, f *Frame) (ret bool) {
+func parseFile(line []byte, f *Frame) bool {
+	ok, _ := parseFileWithMeta(line, f)
+	return ok
+}
+
+// digitLen returns the decimal digit count of a non-negative line number.
+func digitLen(n int) int {
+	digits := 1
+	for n >= 10 {
+		n /= 10
+		digits++
+	}
+	return digits
+}
+
+// parseFileWithMeta parses a file:line location and its trailing metadata.
+// It returns (ok, cgoOnlyPC). cgoOnlyPC is true when the only metadata is a pc= token.
+func parseFileWithMeta(line []byte, f *Frame) (bool, bool) {
 	if len(line) < 2 || line[0] != '\t' {
-		return false
+		return false, false
 	}
 	line = line[1:]
 
-	const (
-		stateFilename = iota
-		stateColon
-		stateLine
-	)
-
-	var (
-		state = stateFilename
-		// fileEnd defers the f.File copy to the exit, so each ":digit" pair in a
-		// file name does not copy the name again.
-		fileEnd = -1
-	)
-	for i, c := range line {
-		switch state {
-		case stateFilename:
-			if c == ':' {
-				state = stateColon
+	for i := 0; i < len(line); {
+		colon := bytes.IndexByte(line[i:], ':')
+		if colon < 0 {
+			return false, false
+		}
+		fileEnd := i + colon
+		j := fileEnd + 1
+		if j >= len(line) || !isDigit(line[j]) {
+			i = j
+			continue
+		}
+		lineNum := int(line[j] - '0')
+		j++
+		for j < len(line) && isDigit(line[j]) {
+			if lineNum > (math.MaxInt-9)/10 {
+				return false, false
 			}
-		case stateColon:
-			if isDigit(c) {
-				fileEnd = i - 1
-				f.Line = int(c - '0')
-				state = stateLine
-				ret = true
-			} else {
-				state = stateFilename
-			}
-		case stateLine:
-			// A space ends the line number. Any other non-digit means the digits were
-			// part of the file name, e.g. /tmp/dir:123/main.go:2, so the scan continues.
-			switch {
-			case c == ' ':
+			lineNum = lineNum*10 + int(line[j]-'0')
+			j++
+		}
+		if j == len(line) {
+			f.File = string(line[:fileEnd])
+			f.Line = lineNum
+			return true, false
+		}
+		if line[j] == ' ' {
+			if ok, cgoOnlyPC := onlyLocationMeta(line[j+1:]); ok {
 				f.File = string(line[:fileEnd])
-				return true
-			case isDigit(c):
-				f.Line = f.Line*10 + int(c-'0')
-			case c == ':':
-				state, ret = stateColon, false
-			default:
-				state, ret = stateFilename, false
+				f.Line = lineNum
+				return true, cgoOnlyPC
 			}
 		}
+		i = j
+	}
+	return false, false
+}
 
+// onlyLocationMeta reports whether rest contains only space-separated Go or cgo
+// location metadata tokens, and whether the sole token is a pc= address.
+func onlyLocationMeta(rest []byte) (bool, bool) {
+	if len(rest) == 0 || (bytes.HasPrefix(rest, offsetPrefix) && isHex(rest[len(offsetPrefix):])) {
+		return true, false
 	}
-	if fileEnd >= 0 {
-		f.File = string(line[:fileEnd])
+	metaCount := 0
+	lastWasPC := false
+	i := 0
+	for i < len(rest) {
+		for i < len(rest) && rest[i] == ' ' {
+			i++
+		}
+		if i == len(rest) {
+			break
+		}
+		start := i
+		for i < len(rest) && rest[i] != ' ' {
+			i++
+		}
+		tok := rest[start:i]
+		if !isLocationMeta(tok) {
+			return false, false
+		}
+		metaCount++
+		lastWasPC = bytes.HasPrefix(tok, cgoPCPrefix)
 	}
-	return
+	return true, metaCount == 1 && lastWasPC
+}
+
+// isLocationMeta reports whether tok is a runtime location metadata token
+// (+0x..., fp=0x..., sp=0x..., or pc=0x...).
+func isLocationMeta(tok []byte) bool {
+	switch {
+	case bytes.HasPrefix(tok, offsetPrefix):
+		return isHex(tok[len(offsetPrefix):])
+	case bytes.HasPrefix(tok, fpPrefix):
+		return isHex(tok[len(fpPrefix):])
+	case bytes.HasPrefix(tok, spPrefix):
+		return isHex(tok[len(spPrefix):])
+	case bytes.HasPrefix(tok, cgoPCPrefix):
+		return isHex(tok[len(cgoPCPrefix):])
+	default:
+		return false
+	}
+}
+
+func isHex(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if !isHexByte(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexByte(c byte) bool {
+	return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 func isDigit(c byte) bool {
