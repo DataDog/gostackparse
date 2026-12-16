@@ -458,20 +458,31 @@ func parseFileWithMeta(line []byte, f *Frame) (bool, bool) {
 		}
 		lineNum := int(line[j] - '0')
 		j++
+		overflow := false
 		for j < len(line) && isDigit(line[j]) {
 			if lineNum > (math.MaxInt-9)/10 {
-				return false, false
+				overflow = true
+				for j < len(line) && isDigit(line[j]) {
+					j++
+				}
+				break
 			}
 			lineNum = lineNum*10 + int(line[j]-'0')
 			j++
 		}
 		if j == len(line) {
+			if overflow {
+				return false, false
+			}
 			f.File = string(line[:fileEnd])
 			f.Line = lineNum
 			return true, false
 		}
 		if line[j] == ' ' {
 			if ok, cgoOnlyPC := onlyLocationMeta(line[j+1:]); ok {
+				if overflow {
+					return false, false
+				}
 				f.File = string(line[:fileEnd])
 				f.Line = lineNum
 				return true, cgoOnlyPC

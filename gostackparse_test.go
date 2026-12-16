@@ -761,6 +761,12 @@ func Test_parseFile(t *testing.T) {
 			wantFrame:  Frame{},
 			wantReturn: false,
 		},
+		{
+			name:       "colon and overflowing digits in path",
+			line:       "\t/tmp/build:20261216123345123456/main.go:34 +0x1",
+			wantFrame:  Frame{File: "/tmp/build:20261216123345123456/main.go", Line: 34},
+			wantReturn: true,
+		},
 	}
 	for _, tt := range tests {
 		if len(tt.line) > 1 {
@@ -790,6 +796,27 @@ func Test_parseFile_LineOverflow(t *testing.T) {
 	var f Frame
 	require.False(t, parseFile([]byte("\t/tmp/main.go:99999999999999999999 +0x1"), &f))
 	require.Equal(t, Frame{}, f)
+	require.False(t, parseFile([]byte("\t/tmp/main.go:99999999999999999999"), &f))
+	require.Equal(t, Frame{}, f)
+}
+
+func TestParse_OverflowingDigitsInPath(t *testing.T) {
+	dump := "goroutine 1 [running]:\nmain.main()\n\t/tmp/build:20261216123345123456/main.go:34 +0x1\n"
+	gs, errs := Parse(strings.NewReader(dump))
+	require.Empty(t, errs)
+	require.Equal(t, []*Goroutine{
+		{
+			ID:    1,
+			State: "running",
+			Stack: []*Frame{
+				{
+					Func: "main.main",
+					File: "/tmp/build:20261216123345123456/main.go",
+					Line: 34,
+				},
+			},
+		},
+	}, gs)
 }
 
 func TestParse_UnbalancedParenBeforePCAborts(t *testing.T) {
