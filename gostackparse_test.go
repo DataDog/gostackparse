@@ -258,6 +258,36 @@ func TestParse_CgoFrames(t *testing.T) {
 			errs:  []string{`invalid function call on line 4: "exit status 2"`},
 		},
 		{
+			name:   "demangled C++ with nested parens and pc only",
+			input:  header + "demo::call(void (*)())\n\tpc=0x484c34\n" + frame,
+			stack:  []*Frame{{Func: "demo::call(void (*)())"}, goFrame},
+			wantID: 1,
+		},
+		{
+			name:   "demangled C++ with nested parens and file location",
+			input:  header + "demo::call(void (*)())\n\t/tmp/demo.cc:12 pc=0x484c34\n" + frame,
+			stack:  []*Frame{{Func: "demo::call(void (*)())", File: "/tmp/demo.cc", Line: 12}, goFrame},
+			wantID: 1,
+		},
+		{
+			name:   "demangled C++ with args and pc only",
+			input:  header + "ns::run(int)\n\tpc=0x484c34\n" + frame,
+			stack:  []*Frame{{Func: "ns::run(int)"}, goFrame},
+			wantID: 1,
+		},
+		{
+			name:   "demangled C++ with args and file location",
+			input:  header + "ns::run(int)\n\t/tmp/demo.cc:12 pc=0x484c34\n" + frame,
+			stack:  []*Frame{{Func: "ns::run(int)", File: "/tmp/demo.cc", Line: 12}, goFrame},
+			wantID: 1,
+		},
+		{
+			name:   "demangled C++ with trailing const and pc only",
+			input:  header + "ns::Foo::run(int) const\n\tpc=0x484c34\n" + frame,
+			stack:  []*Frame{{Func: "ns::Foo::run(int) const"}, goFrame},
+			wantID: 1,
+		},
+		{
 			name:   "symbol before a goroutine header",
 			input:  header + frame + "cLeaf\ngoroutine 2 [running]:\n" + frame,
 			stack:  []*Frame{goFrame},
@@ -278,6 +308,54 @@ func TestParse_CgoFrames(t *testing.T) {
 			}
 			require.Len(t, gs, 1)
 			require.Equal(t, tt.wantID, gs[0].ID)
+			require.Equal(t, tt.stack, gs[0].Stack)
+		})
+	}
+}
+
+func TestParse_NestedParensFunc(t *testing.T) {
+	const header = "goroutine 1 [running]:\n"
+	const caller = "main.main()\n\t/path/file.go:20 +0x2\n"
+	callerFrame := &Frame{Func: "main.main", File: "/path/file.go", Line: 20}
+
+	for _, tt := range []struct {
+		name    string
+		input   string
+		stack   []*Frame
+		wantErr string
+	}{
+		{
+			name:  "type eq struct with nested func pointer",
+			input: header + "type:.eq.struct { a int; f *func(func()) }(0xc000010200, 0xc000010210)\n\t/path/file.go:10 +0x1\n" + caller,
+			stack: []*Frame{
+				{Func: "type:.eq.struct { a int; f *func(func()) }", File: "/path/file.go", Line: 10},
+				callerFrame,
+			},
+		},
+		{
+			name:  "type eq struct with multi-level nested func signature",
+			input: header + "type:.eq.struct { f func(func(int) (string, error)) }(0x1, 0x2)\n\t/path/file.go:10 +0x1\n" + caller,
+			stack: []*Frame{
+				{Func: "type:.eq.struct { f func(func(int) (string, error)) }", File: "/path/file.go", Line: 10},
+				callerFrame,
+			},
+		},
+		{
+			name:    "unbalanced nested parens",
+			input:   header + "type:.eq.struct { f *func(func() }(0x1, 0x2)\n\t/path/file.go:10 +0x1\n" + caller,
+			wantErr: "invalid function call",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gs, errs := Parse(strings.NewReader(tt.input))
+			if tt.wantErr != "" {
+				require.Empty(t, gs)
+				require.Len(t, errs, 1)
+				require.ErrorContains(t, errs[0], tt.wantErr)
+				return
+			}
+			require.Empty(t, errs)
+			require.Len(t, gs, 1)
 			require.Equal(t, tt.stack, gs[0].Stack)
 		})
 	}
@@ -656,7 +734,31 @@ func Test_parseFile(t *testing.T) {
 		{
 			name:       "colon and digits without line",
 			line:       "\t/tmp/dir:123/main.go",
-			wantFrame:  Frame{File: "/tmp/dir", Line: 123},
+			wantFrame:  Frame{},
+			wantReturn: false,
+		},
+		{
+			name:       "colon, digits, and space in path",
+			line:       "\t/tmp/release:12 branch/main.go:34 +0x1",
+			wantFrame:  Frame{File: "/tmp/release:12 branch/main.go", Line: 34},
+			wantReturn: true,
+		},
+		{
+			name:       "colon, digits, and space in path without offset",
+			line:       "\t/tmp/release:12 branch/main.go:34",
+			wantFrame:  Frame{File: "/tmp/release:12 branch/main.go", Line: 34},
+			wantReturn: true,
+		},
+		{
+			name:       "colon, digits, and space in path with registers",
+			line:       "\t/tmp/release:12 branch/main.go:34 +0x1 fp=0x1 sp=0x2 pc=0x3",
+			wantFrame:  Frame{File: "/tmp/release:12 branch/main.go", Line: 34},
+			wantReturn: true,
+		},
+		{
+			name:       "colon, digits, and space without line",
+			line:       "\t/tmp/release:12 branch/main.go",
+			wantFrame:  Frame{},
 			wantReturn: false,
 		},
 	}
@@ -664,7 +766,9 @@ func Test_parseFile(t *testing.T) {
 		if len(tt.line) > 1 {
 			tt.name = "windows+" + tt.name
 			tt.line = "\tC:" + tt.line[1:]
-			tt.wantFrame.File = "C:" + tt.wantFrame.File
+			if tt.wantFrame.File != "" {
+				tt.wantFrame.File = "C:" + tt.wantFrame.File
+			}
 			tests = append(tests, tt)
 		}
 	}
@@ -680,4 +784,17 @@ func Test_parseFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_parseFile_LineOverflow(t *testing.T) {
+	var f Frame
+	require.False(t, parseFile([]byte("\t/tmp/main.go:99999999999999999999 +0x1"), &f))
+	require.Equal(t, Frame{}, f)
+}
+
+func TestParse_UnbalancedParenBeforePCAborts(t *testing.T) {
+	dump := "goroutine 1 [running]:\ngarbage(\n\tpc=0x1234\n"
+	gs, errs := Parse(strings.NewReader(dump))
+	require.Len(t, errs, 1)
+	require.Empty(t, gs)
 }
