@@ -13,9 +13,8 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"regexp"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 )
 
@@ -68,12 +67,25 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 		lineNum int
 		line    []byte
 
-		goroutines  []*Goroutine
-		errs        []error
-		g           *Goroutine
-		f           *Frame
-		funcTailBuf [funcTailInitialCap]byte
-		funcTail    []byte
+		goroutines      []*Goroutine
+		errs            []error
+		g               *Goroutine
+		f               *Frame
+		funcTailBuf     [funcTailInitialCap]byte
+		funcTail        []byte
+		stackScratchBuf [32]*Frame
+		curStack        = stackScratchBuf[:0]
+		gArena          = slabArena[Goroutine]{nextChunk: 1, growChunk: 8, maxChunk: 128}
+		fArena          = slabArena[Frame]{nextChunk: 8, growChunk: 16, maxChunk: 256}
+		stackArena      framePtrArena
+		intern          stringInterner
+
+		flushStack = func() {
+			if len(curStack) > 0 && g != nil {
+				g.Stack = stackArena.copy(curStack)
+				curStack = curStack[:0]
+			}
+		}
 
 		abortGoroutine = func(msg string) {
 			err := fmt.Errorf(
@@ -86,17 +98,27 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 			// An invalid header appends a nil g, which has nothing to keep.
 			// Ancestors are not in goroutines, so mark the top-level entry.
 			if top := goroutines[len(goroutines)-1]; opts.KeepIncomplete && top != nil {
+				flushStack()
 				top.Incomplete = true
 			} else {
+				curStack = curStack[:0]
 				goroutines = goroutines[0 : len(goroutines)-1]
 			}
 			state = stateHeader
 		}
 	)
 
+	bufPtr := scanBufPool.Get().(*[]byte)
+	defer scanBufPool.Put(bufPtr)
+	scanBuf := *bufPtr
+	maxLineSize := bufio.MaxScanTokenSize
 	if opts.MaxLineSize > 0 {
-		sc.Buffer(nil, opts.MaxLineSize)
+		maxLineSize = opts.MaxLineSize
+		if maxLineSize < len(scanBuf) {
+			scanBuf = scanBuf[:maxLineSize:maxLineSize]
+		}
 	}
+	sc.Buffer(scanBuf, maxLineSize)
 
 	// This for loop implements a simple line based state machine for parsing
 	// the goroutines dump. The state != stateHeader makes sure we handle an
@@ -122,7 +144,16 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 				if !bytes.HasPrefix(line, goroutinePrefix) {
 					continue
 				}
-				g = parseGoroutineHeader(line[len(goroutinePrefix):])
+				id, gState, wait, locked, ok := parseGoroutineHeaderRaw(line[len(goroutinePrefix):])
+				if ok {
+					g = gArena.alloc()
+					g.ID = id
+					g.State = internState(gState, &intern)
+					g.Wait = wait
+					g.LockedToThread = locked
+				} else {
+					g = nil
+				}
 				goroutines = append(goroutines, g)
 			}
 			if state == stateOriginatingFrom {
@@ -135,7 +166,9 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 					abortGoroutine(err.Error())
 					continue
 				}
-				ancestorG := &Goroutine{ID: ancestorID}
+				flushStack()
+				ancestorG := gArena.alloc()
+				ancestorG.ID = ancestorID
 				g.Ancestor = ancestorG
 				g = ancestorG
 			}
@@ -145,8 +178,8 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 				abortGoroutine("invalid goroutine header")
 			}
 		case stateStackFunc, stateCreatedByFunc:
-			f = parseFunc(line, state)
-			if f == nil {
+			funcName, ok := parseFuncName(line, state)
+			if !ok {
 				if bytes.HasSuffix(line, framesElidedSuffix) {
 					g.FramesElided = true
 					state = stateCreatedBy
@@ -156,12 +189,14 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 					state = stateOriginatingFrom
 					goto statemachine
 				}
-				if cgoF, needsLocation := parseCgoFunc(line); cgoF != nil {
-					f = cgoF
+				if cgoFunc, needsLocation, cgoOK := parseCgoFuncName(line); cgoOK {
+					f = fArena.alloc()
 					if needsLocation {
+						f.Func = intern.internFunc(cgoFunc)
 						state = stateCgoFile
 					} else {
-						g.Stack = append(g.Stack, f)
+						f.Func = nonGoFunc
+						curStack = append(curStack, f)
 						state = stateCreatedBy
 					}
 					continue
@@ -169,14 +204,16 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 				abortGoroutine("invalid function call")
 				continue
 			}
+			f = fArena.alloc()
+			f.Func = intern.internFunc(funcName)
 			if state == stateStackFunc {
-				funcTail = append(funcTailBuf[:0], line[len(f.Func):]...)
+				funcTail = append(funcTailBuf[:0], line[len(funcName):]...)
 				state = stateStackFile
 			} else {
 				state = stateCreatedByFile
 			}
 		case stateCgoFile:
-			if !parseCgoFile(line, f) {
+			if !parseCgoFileIntern(line, f, &intern) {
 				// Not a C frame: report the function line, as without C frame
 				// support, then parse this line again.
 				next := line
@@ -185,27 +222,29 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 				line, lineNum = next, lineNum+1
 				goto statemachine
 			}
-			g.Stack = append(g.Stack, f)
+			curStack = append(curStack, f)
 			state = stateCreatedBy
 		case stateStackFile, stateCreatedByFile:
-			ok, cgoOnlyPC := parseFileWithMeta(line, f)
+			file, lineNo, cgoOnlyPC, ok := parseFileLocation(line)
 			if !ok {
-				if state == stateStackFile && parseCgoFile(line, f) {
+				if state == stateStackFile && parseCgoFileIntern(line, f, &intern) {
 					f.Func += string(funcTail)
-					g.Stack = append(g.Stack, f)
+					curStack = append(curStack, f)
 					state = stateCreatedBy
 					continue
 				}
 				abortGoroutine("invalid file:line ref")
 				continue
 			}
+			f.File = intern.internFile(file)
+			f.Line = lineNo
 			if state == stateStackFile && cgoOnlyPC {
 				f.Func += string(funcTail)
 			}
 
 			// Attach f only after parseFile succeeds so KeepIncomplete never keeps a half frame.
 			if state == stateStackFile {
-				g.Stack = append(g.Stack, f)
+				curStack = append(curStack, f)
 			} else {
 				g.CreatedBy = f
 			}
@@ -216,6 +255,7 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 				state = stateCreatedByFunc
 				goto statemachine
 			} else if len(line) == 0 {
+				flushStack()
 				state = stateHeader
 			} else {
 				state = stateStackFunc
@@ -228,6 +268,169 @@ func ParseWithOptions(r io.Reader, opts ParseOptions) ([]*Goroutine, []error) {
 		errs = append(errs, err)
 	}
 	return goroutines, errs
+}
+
+const (
+	defaultScanBufSize = 4096
+	internMapThreshold = 12
+	internMaxLen       = 512
+)
+
+var scanBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, defaultScanBufSize)
+		return &b
+	},
+}
+
+type slabArena[T any] struct {
+	buf       []T
+	nextChunk int
+	growChunk int
+	maxChunk  int
+}
+
+func (a *slabArena[T]) alloc() *T {
+	if len(a.buf) == 0 {
+		n := a.nextChunk
+		if a.growChunk > 0 {
+			a.nextChunk = a.growChunk
+			a.growChunk = 0
+		} else if n < a.maxChunk {
+			a.nextChunk = n * 2
+		}
+		a.buf = make([]T, n)
+	}
+	v := &a.buf[0]
+	a.buf = a.buf[1:]
+	return v
+}
+
+type framePtrArena struct {
+	buf       []*Frame
+	nextChunk int
+}
+
+func (a *framePtrArena) copy(src []*Frame) []*Frame {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if n > len(a.buf) {
+		chunk := a.nextChunk
+		if chunk == 0 {
+			chunk = 8
+			a.nextChunk = 16
+		} else if chunk < 512 {
+			a.nextChunk = chunk * 2
+		}
+		if n > chunk {
+			out := make([]*Frame, n)
+			copy(out, src)
+			return out
+		}
+		a.buf = make([]*Frame, chunk)
+	}
+	out := a.buf[:n:n]
+	copy(out, src)
+	a.buf = a.buf[n:]
+	return out
+}
+
+type stringInterner struct {
+	lastFunc  string
+	lastFile  string
+	lastState string
+	misses    int
+	m         map[string]string
+}
+
+func (si *stringInterner) internFunc(b []byte) string {
+	return si.intern(b, &si.lastFunc)
+}
+
+func (si *stringInterner) internFile(b []byte) string {
+	return si.intern(b, &si.lastFile)
+}
+
+func (si *stringInterner) internState(b []byte) string {
+	return si.intern(b, &si.lastState)
+}
+
+func (si *stringInterner) intern(b []byte, last *string) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if string(b) == *last {
+		return *last
+	}
+	s := si.lookupOrInsert(b)
+	*last = s
+	return s
+}
+
+func (si *stringInterner) lookupOrInsert(b []byte) string {
+	if len(b) > internMaxLen {
+		return string(b)
+	}
+	if si.m == nil {
+		si.misses++
+		if si.misses < internMapThreshold {
+			return string(b)
+		}
+		si.m = make(map[string]string, 32)
+	}
+	if s, ok := si.m[string(b)]; ok {
+		return s
+	}
+	s := string(b)
+	si.m[s] = s
+	return s
+}
+
+func internState(b []byte, intern *stringInterner) string {
+	switch string(b) {
+	case "running":
+		return "running"
+	case "runnable":
+		return "runnable"
+	case "chan receive":
+		return "chan receive"
+	case "chan send":
+		return "chan send"
+	case "select":
+		return "select"
+	case "sleep":
+		return "sleep"
+	case "IO wait":
+		return "IO wait"
+	case "syscall":
+		return "syscall"
+	case "semacquire":
+		return "semacquire"
+	case "sync.Mutex.Lock":
+		return "sync.Mutex.Lock"
+	case "sync.Cond.Wait":
+		return "sync.Cond.Wait"
+	case "sync.WaitGroup.Wait":
+		return "sync.WaitGroup.Wait"
+	case "GC sweep wait":
+		return "GC sweep wait"
+	case "GC scavenge wait":
+		return "GC scavenge wait"
+	case "GC worker (idle)":
+		return "GC worker (idle)"
+	case "finalizer wait":
+		return "finalizer wait"
+	case "force gc (idle)":
+		return "force gc (idle)"
+	case "chan receive (durable)":
+		return "chan receive (durable)"
+	}
+	if intern != nil {
+		return intern.internState(b)
+	}
+	return string(b)
 }
 
 // nonGoFunc is the name that the runtime prints for a C frame without a symbol.
@@ -244,10 +447,12 @@ var (
 	fpPrefix              = []byte("fp=0x")
 	spPrefix              = []byte("sp=0x")
 	cgoPCPrefix           = []byte("pc=0x")
-)
-
-var goroutineHeader = regexp.MustCompile(
-	`^(\d+) [^[]*\[([^,\]{]+)(?:, (\d+) minutes)?(, locked to thread)?(?:, synctest bubble \d+)?(?: labels:\{.*\})?\](?: \{.*\})?:$`,
+	minutesSuffix         = []byte(" minutes")
+	lockedToThreadBytes   = []byte(", locked to thread")
+	synctestPrefix        = []byte(", synctest bubble ")
+	labelsPrefix          = []byte(" labels:{")
+	labelsStateSuffix     = []byte(" labels:")
+	labelsCloseOpen       = []byte("}] {")
 )
 
 // parseGoroutineHeader parses a goroutine header line and returns a new
@@ -264,51 +469,155 @@ var goroutineHeader = regexp.MustCompile(
 // Example Output:
 // &Goroutine{ID: 1, State "chan receive", Waitduration: 6883*time.Minute}
 func parseGoroutineHeader(line []byte) *Goroutine {
-	// TODO(fg) would probably be faster if we didn't use a regexp for this, but
-	// might be more hassle than its worth.
-	m := goroutineHeader.FindSubmatch(line)
-	if len(m) != 5 {
+	id, state, wait, locked, ok := parseGoroutineHeaderRaw(line)
+	if !ok {
 		return nil
 	}
-	var (
-		id          = m[1]
-		state       = m[2]
-		waitminutes = m[3]
-		locked      = m[4]
-
-		g   = &Goroutine{State: string(state), LockedToThread: len(locked) > 0}
-		err error
-	)
-
-	// regex currently sucks `abc minutes` into the state string if abc is
-	// non-numeric, let's not consider this a valid goroutine.
-	if strings.HasSuffix(g.State, " minutes") {
-		return nil
+	return &Goroutine{
+		ID:             id,
+		State:          internState(state, nil),
+		Wait:           wait,
+		LockedToThread: locked,
 	}
-	if g.ID, err = strconv.Atoi(string(id)); err != nil {
-		// should be impossible to end up here
-		return nil
-	}
-	if len(waitminutes) > 0 {
-		min, err := strconv.Atoi(string(waitminutes))
-		if err != nil {
-			// should be impossible to end up here
-			return nil
-		}
-		g.Wait = time.Duration(min) * time.Minute
-	}
-	return g
 }
 
-// parseFunc parse a func call with potential argument addresses and returns a
-// new Frame for it on success or nil on error.
-//
-// Example Input:
-// runtime/pprof.writeGoroutineStacks(0x2b016e0, 0xc0995cafc0, 0xc00468e150, 0x0)
-//
-// Example Output:
-// &Frame{Func: "runtime/pprof.writeGoroutineStacks"}
-func parseFunc(line []byte, state parserState) *Frame {
+func parseGoroutineHeaderRaw(line []byte) (id int, state []byte, wait time.Duration, locked bool, ok bool) {
+	if len(line) < 6 || line[len(line)-1] != ':' {
+		return 0, nil, 0, false, false
+	}
+	line = line[:len(line)-1]
+
+	digits := countDigits(line)
+	if digits == 0 || digits >= len(line) || line[digits] != ' ' {
+		return 0, nil, 0, false, false
+	}
+	id, ok = parsePositiveInt(line[:digits])
+	if !ok {
+		return 0, nil, 0, false, false
+	}
+
+	rest := line[digits+1:]
+	openBracket := bytes.IndexByte(rest, '[')
+	if openBracket < 0 {
+		return 0, nil, 0, false, false
+	}
+	rest = rest[openBracket+1:]
+
+	stateEnd := scanHeaderState(rest)
+	if stateEnd == 0 || stateEnd >= len(rest) {
+		return 0, nil, 0, false, false
+	}
+	state = rest[:stateEnd]
+	rest = rest[stateEnd:]
+	if rest[0] == '{' {
+		if !bytes.HasSuffix(state, labelsStateSuffix) || len(state) == len(labelsStateSuffix) {
+			return 0, nil, 0, false, false
+		}
+		state = state[:len(state)-len(labelsStateSuffix)]
+		if bytes.HasSuffix(state, minutesSuffix) || !validLabelsTail(rest[1:]) {
+			return 0, nil, 0, false, false
+		}
+		return id, state, 0, false, true
+	}
+	if bytes.HasSuffix(state, minutesSuffix) {
+		return 0, nil, 0, false, false
+	}
+
+	wait, locked, ok = parseHeaderOptions(rest)
+	if !ok {
+		return 0, nil, 0, false, false
+	}
+	return id, state, wait, locked, true
+}
+
+func scanHeaderState(b []byte) int {
+	for i, c := range b {
+		if c == ',' || c == ']' || c == '{' {
+			return i
+		}
+	}
+	return len(b)
+}
+
+func countDigits(b []byte) int {
+	i := 0
+	for i < len(b) && isDigit(b[i]) {
+		i++
+	}
+	return i
+}
+
+func parseHeaderOptions(rest []byte) (wait time.Duration, locked bool, ok bool) {
+	if len(rest) > 2 && rest[0] == ',' && rest[1] == ' ' {
+		if n := countDigits(rest[2:]); n > 0 && bytes.HasPrefix(rest[2+n:], minutesSuffix) {
+			min, valid := parsePositiveInt(rest[2 : 2+n])
+			if !valid {
+				return 0, false, false
+			}
+			wait = time.Duration(min) * time.Minute
+			rest = rest[2+n+len(minutesSuffix):]
+		}
+	}
+
+	if bytes.HasPrefix(rest, lockedToThreadBytes) {
+		locked = true
+		rest = rest[len(lockedToThreadBytes):]
+	}
+
+	if bytes.HasPrefix(rest, synctestPrefix) {
+		if n := countDigits(rest[len(synctestPrefix):]); n > 0 {
+			rest = rest[len(synctestPrefix)+n:]
+		}
+	}
+
+	if bytes.HasPrefix(rest, labelsPrefix) {
+		return wait, locked, validLabelsTail(rest[len(labelsPrefix):])
+	}
+	if len(rest) == 0 || rest[0] != ']' {
+		return 0, false, false
+	}
+	rest = rest[1:]
+	if len(rest) == 0 {
+		return wait, locked, true
+	}
+	if len(rest) >= 3 && rest[0] == ' ' && rest[1] == '{' && rest[len(rest)-1] == '}' && bytes.IndexByte(rest, '\n') < 0 {
+		return wait, locked, true
+	}
+	return 0, false, false
+}
+
+func validLabelsTail(rest []byte) bool {
+	if bytes.IndexByte(rest, '\n') >= 0 {
+		return false
+	}
+	if len(rest) >= 2 && rest[len(rest)-2] == '}' && rest[len(rest)-1] == ']' {
+		return true
+	}
+	if len(rest) >= 5 && rest[len(rest)-1] == '}' && bytes.Contains(rest[:len(rest)-1], labelsCloseOpen) {
+		return true
+	}
+	return false
+}
+
+func parsePositiveInt(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if !isDigit(c) {
+			return 0, false
+		}
+		d := int(c - '0')
+		if n > (math.MaxInt-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, true
+}
+
+func parseFuncName(line []byte, state parserState) ([]byte, bool) {
 	// createdBy func calls don't have trailing parens, just return them as-is.
 	if state == stateCreatedByFunc {
 		// go 1.21 changes the "created by" line to include the
@@ -318,21 +627,20 @@ func parseFunc(line []byte, state parserState) *Frame {
 		// We are at the beginning of the function name, so we should
 		// just show up to the first space which follows the end of the
 		// function name.
-		i := bytes.Index(line, []byte(" "))
-		if i > 0 {
-			return &Frame{Func: string(line[:i])}
+		if i := bytes.IndexByte(line, ' '); i > 0 {
+			return line[:i], true
 		}
-		return &Frame{Func: string(line)}
+		return line, true
 	}
 
 	firstOpen := bytes.IndexByte(line, '(')
 	if firstOpen < 0 || bytes.IndexByte(line[:firstOpen], ')') >= 0 {
-		return nil
+		return nil, false
 	}
 	if firstOpen > 0 && line[len(line)-1] == ')' &&
 		bytes.IndexByte(line[firstOpen+1:], '(') < 0 &&
 		bytes.IndexByte(line[firstOpen+1:len(line)-1], ')') < 0 {
-		return &Frame{Func: string(line[:firstOpen])}
+		return line[:firstOpen], true
 	}
 
 	openIndex := firstOpen
@@ -346,44 +654,30 @@ func parseFunc(line []byte, state parserState) *Frame {
 			depth++
 		case ')':
 			if depth == 0 {
-				return nil
+				return nil, false
 			}
 			depth--
 		}
 	}
 
 	if depth != 0 || openIndex <= 0 {
-		return nil
+		return nil, false
 	}
-	return &Frame{Func: string(line[0:openIndex])}
+	return line[:openIndex], true
 }
 
-// parseCgoFunc recognizes C frame function lines without parentheses that the
-// Go runtime prints around cgo calls, and returns the frame and whether the
-// runtime prints a location line for it. It returns nil for lines with
-// parentheses (such as Go frame lines).
-func parseCgoFunc(line []byte) (*Frame, bool) {
+func parseCgoFuncName(line []byte) ([]byte, bool, bool) {
 	// Without a symbolizer, the runtime prints each C frame on one line.
 	if bytes.HasPrefix(line, nonGoFuncAtPrefix) {
-		return &Frame{Func: nonGoFunc}, false
+		return nil, false, true
 	}
 	if len(line) > 0 && line[0] != '\t' && bytes.IndexAny(line, "()") < 0 {
-		return &Frame{Func: string(line)}, true
+		return line, true, true
 	}
-	return nil, false
+	return nil, false, false
 }
 
-// parseCgoFile parses the location line of a symbolized C frame and updates f
-// accordingly or returns false on error. The runtime prints the file and line
-// only if the symbolizer gives them.
-//
-// Example Input:
-// \t/tmp/crash.c:3 pc=0x484c34
-// \tpc=0x484c34
-//
-// Example Update:
-// &Frame{File: "/tmp/crash.c", Line: 3}
-func parseCgoFile(line []byte, f *Frame) bool {
+func parseCgoFileIntern(line []byte, f *Frame, intern *stringInterner) bool {
 	if len(line) < 2 || line[0] != '\t' {
 		return false
 	}
@@ -400,14 +694,15 @@ func parseCgoFile(line []byte, f *Frame) bool {
 	if i == 1 {
 		return true
 	}
-	var loc Frame
-	if !parseFile(line[:i], &loc) {
+	file, lineNo, _, ok := parseFileLocation(line[:i])
+	if !ok {
 		return false
 	}
-	if len("\t")+len(loc.File)+1+digitLen(loc.Line) != i-1 {
+	if len("\t")+len(file)+1+digitLen(lineNo) != i-1 {
 		return false
 	}
-	f.File, f.Line = loc.File, loc.Line
+	f.File = intern.internFile(file)
+	f.Line = lineNo
 	return true
 }
 
@@ -423,8 +718,13 @@ func parseCgoFile(line []byte, f *Frame) bool {
 // Note: The +0x36c is the relative pc offset from the function entry pc. It's
 // omitted if it's 0.
 func parseFile(line []byte, f *Frame) bool {
-	ok, _ := parseFileWithMeta(line, f)
-	return ok
+	file, lineNo, _, ok := parseFileLocation(line)
+	if !ok {
+		return false
+	}
+	f.File = string(file)
+	f.Line = lineNo
+	return true
 }
 
 // digitLen returns the decimal digit count of a non-negative line number.
@@ -437,18 +737,16 @@ func digitLen(n int) int {
 	return digits
 }
 
-// parseFileWithMeta parses a file:line location and its trailing metadata.
-// It returns (ok, cgoOnlyPC). cgoOnlyPC is true when the only metadata is a pc= token.
-func parseFileWithMeta(line []byte, f *Frame) (bool, bool) {
+func parseFileLocation(line []byte) ([]byte, int, bool, bool) {
 	if len(line) < 2 || line[0] != '\t' {
-		return false, false
+		return nil, 0, false, false
 	}
 	line = line[1:]
 
 	for i := 0; i < len(line); {
 		colon := bytes.IndexByte(line[i:], ':')
 		if colon < 0 {
-			return false, false
+			return nil, 0, false, false
 		}
 		fileEnd := i + colon
 		j := fileEnd + 1
@@ -472,25 +770,21 @@ func parseFileWithMeta(line []byte, f *Frame) (bool, bool) {
 		}
 		if j == len(line) {
 			if overflow {
-				return false, false
+				return nil, 0, false, false
 			}
-			f.File = string(line[:fileEnd])
-			f.Line = lineNum
-			return true, false
+			return line[:fileEnd], lineNum, false, true
 		}
 		if line[j] == ' ' {
 			if ok, cgoOnlyPC := onlyLocationMeta(line[j+1:]); ok {
 				if overflow {
-					return false, false
+					return nil, 0, false, false
 				}
-				f.File = string(line[:fileEnd])
-				f.Line = lineNum
-				return true, cgoOnlyPC
+				return line[:fileEnd], lineNum, cgoOnlyPC, true
 			}
 		}
 		i = j
 	}
-	return false, false
+	return nil, 0, false, false
 }
 
 // onlyLocationMeta reports whether rest contains only space-separated Go or cgo
