@@ -599,6 +599,77 @@ func BenchmarkGostackparse(b *testing.B) {
 	b.ReportMetric(mbPerSec, "MiB/s")
 }
 
+func BenchmarkParse_Small(b *testing.B) {
+	data, err := ioutil.ReadFile(filepath.Join("test-fixtures", "lockedm.txt"))
+	require.NoError(b, err)
+
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		gs, errs := Parse(bytes.NewReader(data))
+		if len(errs) != 0 {
+			b.Fatal(errs)
+		}
+		if len(gs) != 1 {
+			b.Fatalf("got %d goroutines, want 1", len(gs))
+		}
+	}
+}
+
+func BenchmarkParse_Large(b *testing.B) {
+	base, err := ioutil.ReadFile(filepath.Join("test-fixtures", "waitsince.txt"))
+	require.NoError(b, err)
+
+	const repeats = 55
+	var buf bytes.Buffer
+	buf.Grow((len(base) + 1) * repeats)
+	for i := 0; i < repeats; i++ {
+		if i > 0 {
+			buf.WriteByte('\n')
+		}
+		buf.Write(base)
+	}
+	data := buf.Bytes()
+
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		gs, errs := Parse(bytes.NewReader(data))
+		if len(errs) != 0 {
+			b.Fatal(errs)
+		}
+		if len(gs) != 9*repeats {
+			b.Fatalf("got %d goroutines, want %d", len(gs), 9*repeats)
+		}
+	}
+}
+
+func BenchmarkParse_DeepRecursive(b *testing.B) {
+	const depth = 100
+	var buf bytes.Buffer
+	buf.WriteString("goroutine 1 [running]:\n")
+	for i := 0; i < depth; i++ {
+		fmt.Fprintf(&buf, "github.com/example/app/internal/worker.recurse(0x%x)\n\t/src/github.com/example/app/internal/worker/recurse.go:42 +0x2a\n", i)
+	}
+	buf.WriteString("main.main()\n\t/src/github.com/example/app/cmd/server/main.go:18 +0x15\n")
+	data := buf.Bytes()
+
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		gs, errs := Parse(bytes.NewReader(data))
+		if len(errs) != 0 {
+			b.Fatal(errs)
+		}
+		if len(gs) != 1 || len(gs[0].Stack) != depth+1 {
+			b.Fatalf("unexpected parse result: goroutines=%d", len(gs))
+		}
+	}
+}
+
 // Using go:embed to load test fixtures into memory, so the internal fuzzing infra doesn't need to handle individual files
 // along with the fuzzer binary.
 //
